@@ -6,6 +6,8 @@ from typing import Any
 import pytest
 from inline_snapshot import snapshot
 
+from agents import Agent, Runner, function_tool
+from agents.testing import ScriptedModel, function_call
 from agents.tracing import (
     Span,
     Trace,
@@ -546,3 +548,99 @@ def test_trace_to_json_only_includes_tracing_api_key_when_requested():
         with_key = tr.to_json(include_tracing_api_key=True)
         assert with_key is not None
         assert with_key["tracing_api_key"] == "secret-key"
+
+
+### Cancellation
+
+
+async def test_function_span_records_error_when_tool_is_cancelled():
+    """A tool still running when its run is cancelled must not look like a clean return."""
+
+    async def slow_tool() -> None:
+        with function_span("slow_tool"):
+            await asyncio.sleep(10)
+        return None
+
+    with trace(workflow_name="test"):
+        task = asyncio.ensure_future(slow_tool())
+        await asyncio.sleep(0.01)  # let the span start
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    spans = fetch_normalized_spans()
+    assert len(spans) == 1
+    children = spans[0]["children"]
+    assert [child["type"] for child in children] == ["function"]
+    assert children[0]["error"] == {"message": "Cancelled", "data": None}
+
+
+async def test_function_span_keeps_error_already_set_before_cancellation():
+    """A more specific error attached earlier is not overwritten by the cancellation."""
+
+    async def failing_tool() -> None:
+        with function_span("failing_tool") as span:
+            span.set_error(
+                SpanError(message="Error running tool", data={"tool_name": "failing_tool"})
+            )
+            await asyncio.sleep(10)
+        return None
+
+    with trace(workflow_name="test"):
+        task = asyncio.ensure_future(failing_tool())
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    spans = fetch_normalized_spans()
+    children = spans[0]["children"]
+    assert children[0]["error"] == {
+        "message": "Error running tool",
+        "data": {"tool_name": "failing_tool"},
+    }
+
+
+async def test_function_span_is_clean_when_run_completes_normally():
+    """The control: a span that ends normally still has no error."""
+    with trace(workflow_name="test"):
+        with function_span("fast_tool"):
+            await asyncio.sleep(0)
+
+    spans = fetch_normalized_spans()
+    children = spans[0]["children"]
+    assert "error" not in children[0]
+
+
+async def test_run_cancelled_mid_tool_marks_function_span_as_error():
+    """End to end: cancelling the run while a tool is executing marks that tool's span."""
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    @function_tool
+    async def slow_tool() -> str:
+        """Takes a long time."""
+        started.set()
+        await never.wait()
+        return "done"
+
+    agent = Agent(
+        name="test",
+        model=ScriptedModel([[function_call("slow_tool", {}, call_id="c1")]]),
+        tools=[slow_tool],
+    )
+    run = asyncio.ensure_future(Runner.run(agent, "go"))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    def function_spans_of(node: dict[str, Any]) -> list[dict[str, Any]]:
+        found = [node] if node.get("type") == "function" else []
+        for child in node.get("children", []):
+            found.extend(function_spans_of(child))
+        return found
+
+    function_spans = [s for tr in fetch_normalized_spans() for s in function_spans_of(tr)]
+    assert len(function_spans) == 1
+    assert function_spans[0]["error"] == {"message": "Cancelled", "data": None}

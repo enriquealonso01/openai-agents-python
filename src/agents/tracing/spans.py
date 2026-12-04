@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 import contextvars
 from typing import Any, Generic, TypeVar
 
@@ -368,6 +369,16 @@ class SpanImpl(Span[TSpanData]):
         if exc_type is GeneratorExit:
             _finish_on_generator_exit(self)
         else:
+            if (
+                exc_type is not None
+                and self._error is None
+                and isinstance(exc_val, asyncio.CancelledError)
+            ):
+                # A tool still running when its run is cancelled unwinds through here
+                # without the ``except Exception`` handlers ever seeing the
+                # ``CancelledError`` (it is a ``BaseException``), so no error would be
+                # attached and the span would end looking like a clean ``None`` return.
+                self._error = SpanError(message="Cancelled", data=None)
             self.finish(reset_current=True)
 
     def set_error(self, error: SpanError) -> None:
