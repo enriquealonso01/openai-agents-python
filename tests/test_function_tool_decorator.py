@@ -17,9 +17,18 @@ from inline_snapshot import snapshot
 from pydantic import BaseModel
 from typing_extensions import Self
 
-from agents import Agent, FunctionTool, ImageGenerationTool, UserError, function_tool
+from agents import (
+    Agent,
+    FunctionTool,
+    ImageGenerationTool,
+    RunConfig,
+    Runner,
+    UserError,
+    function_tool,
+)
 from agents.decorators import tool
 from agents.run_context import RunContextWrapper
+from agents.testing import ScriptedModel, assistant_message, function_call
 from agents.tool_context import ToolContext
 
 
@@ -1008,3 +1017,76 @@ def test_function_tool_timeout_arguments_are_keyword_only() -> None:
     assert signature.parameters["timeout"].kind is inspect.Parameter.KEYWORD_ONLY
     assert signature.parameters["timeout_behavior"].kind is inspect.Parameter.KEYWORD_ONLY
     assert signature.parameters["timeout_error_function"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+@pytest.mark.asyncio
+async def test_sync_decorator_around_async_function_is_awaited() -> None:
+    """A plain ``functools.wraps`` wrapper hides the ``async def`` it wraps.
+
+    The tool must still await the wrapped coroutine function.
+    """
+
+    def log_calls(func: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return func(*args, **kwargs)
+
+        return wrapper
+
+    @function_tool
+    @log_calls
+    async def fetch_weather(city: str) -> str:
+        return f"sunny in {city}"
+
+    output = await fetch_weather.on_invoke_tool(ctx_wrapper(), '{"city": "Tokyo"}')
+    assert output == "sunny in Tokyo"
+
+    model = ScriptedModel(
+        [
+            [function_call("fetch_weather", {"city": "Tokyo"}, call_id="call_1")],
+            [assistant_message("done")],
+        ]
+    )
+    agent = Agent(name="Weather", model=model, tools=[fetch_weather])
+    run_config = RunConfig(tracing_disabled=True)
+    result = await Runner.run(agent, "Weather in Tokyo?", run_config=run_config)
+    outputs = [item.output for item in result.new_items if item.type == "tool_call_output_item"]
+    assert outputs == ["sunny in Tokyo"]
+
+
+@pytest.mark.asyncio
+async def test_sync_decorator_around_async_function_takes_context() -> None:
+    def passthrough(func: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return func(*args, **kwargs)
+
+        return wrapper
+
+    @function_tool
+    @passthrough
+    async def greet(ctx: ToolContext[Any], name: str) -> str:
+        return f"{ctx.tool_name}:{name}"
+
+    assert await greet.on_invoke_tool(ctx_wrapper(), '{"name": "Ada"}') == "dummy:Ada"
+
+
+@pytest.mark.asyncio
+async def test_sync_function_wrapping_coroutine_function_ignores_async_returned_awaitable() -> None:
+    """The ``__wrapped__`` lookup decides sync-vs-async.
+
+    An awaitable returned by a plain sync function stays as-is.
+    """
+
+    async def coroutine() -> int:
+        return 12
+
+    awaitable = coroutine()
+
+    def handler() -> Any:
+        return awaitable
+
+    wrapped = function_tool(handler)
+    returned = await wrapped.on_invoke_tool(ctx_wrapper(), "{}")
+    assert returned is awaitable
+    assert await returned == 12

@@ -2777,7 +2777,13 @@ def function_tool(
             name_override,
             use_docstring_info,
         )
-        is_sync_function_tool = not inspect.iscoroutinefunction(the_func)
+        # A plain ``functools.wraps`` decorator around an ``async def`` leaves a synchronous
+        # wrapper, so ``iscoroutinefunction`` is False even though calling it only produces a
+        # coroutine. ``inspect.unwrap`` follows the ``__wrapped__`` chain to the real target.
+        is_sync_function_tool = not (
+            inspect.iscoroutinefunction(the_func)
+            or inspect.iscoroutinefunction(inspect.unwrap(the_func))
+        )
         schema = _build_function_schema(
             func=the_func,
             name_override=name_override,
