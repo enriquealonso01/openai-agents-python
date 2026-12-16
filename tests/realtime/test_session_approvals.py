@@ -25,6 +25,7 @@ from agents.realtime.session import (
     REJECTION_MESSAGE,
     RealtimeSession,
 )
+from agents.run_config import ToolErrorFormatterArgs
 from agents.tool import FunctionTool, function_tool, tool_namespace
 from agents.tool_context import ToolContext
 from agents.tool_guardrails import (
@@ -676,6 +677,112 @@ class TestToolCallExecution:
         await reject_task
 
         assert len(mock_model.sent_tool_outputs) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("async_tool_calls", [False, True])
+    async def test_raising_function_tool_uses_run_level_formatter(
+        self, mock_model, mock_agent, async_tool_calls
+    ):
+        """A function tool that raises should go through the run-level ``tool_error_formatter``.
+
+        ``Runner`` already routes ``tool_exception`` failures through
+        ``RunConfig.tool_error_formatter`` when the tool uses the default failure handler.
+        ``RealtimeSession`` builds its ``ToolContext`` without the run config, so the same
+        failure used to fall back to the default message without consulting the formatter.
+        """
+
+        @function_tool
+        def charge_card() -> str:
+            raise RuntimeError("card_declined")
+
+        mock_agent.get_all_tools.return_value = [charge_card]
+        seen: list[tuple[str, str, str | None]] = []
+
+        def formatter(args: ToolErrorFormatterArgs) -> str:
+            seen.append((args.kind, args.tool_name, args.default_message))
+            return f"custom:{args.kind}:{args.tool_name}"
+
+        session = RealtimeSession(
+            mock_model,
+            mock_agent,
+            None,
+            run_config={"tool_error_formatter": formatter, "async_tool_calls": async_tool_calls},
+        )
+
+        await session._handle_tool_call(
+            RealtimeModelToolCallEvent(name="charge_card", call_id="call_raises", arguments="{}")
+        )
+        if async_tool_calls:
+            await asyncio.gather(*list(session._tool_call_tasks))
+
+        default_message = "An error occurred while running the tool."
+        assert seen == [("tool_exception", "charge_card", default_message)]
+        assert _sent_tool_output_strings(mock_model) == ["custom:tool_exception:charge_card"]
+
+        events = []
+        while not session._event_queue.empty():
+            events.append(await session._event_queue.get())
+
+        assert [ev.output for ev in events if isinstance(ev, RealtimeToolEnd)] == [
+            "custom:tool_exception:charge_card"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_raising_function_tool_without_formatter_keeps_default_message(
+        self, mock_model, mock_agent
+    ):
+        """No run-level formatter configured: the default failure message is sent unchanged."""
+
+        @function_tool
+        def charge_card() -> str:
+            raise RuntimeError("card_declined")
+
+        mock_agent.get_all_tools.return_value = [charge_card]
+        session = RealtimeSession(
+            mock_model, mock_agent, None, run_config={"async_tool_calls": False}
+        )
+
+        await session._handle_tool_call(
+            RealtimeModelToolCallEvent(name="charge_card", call_id="call_default", arguments="{}")
+        )
+
+        outputs = _sent_tool_output_strings(mock_model)
+        assert outputs == ["An error occurred while running the tool."]
+
+    @pytest.mark.asyncio
+    async def test_custom_failure_error_function_bypasses_run_level_formatter(
+        self, mock_model, mock_agent
+    ):
+        """A tool with its own ``failure_error_function`` keeps it; the run-level formatter is
+        only consulted for tools on the default failure handler."""
+
+        def custom_failure(_ctx: ToolContext[Any], error: Exception) -> str:
+            return f"tool-level: {error}"
+
+        @function_tool(failure_error_function=custom_failure)
+        def charge_card() -> str:
+            raise RuntimeError("card_declined")
+
+        mock_agent.get_all_tools.return_value = [charge_card]
+        seen: list[str] = []
+
+        def formatter(_args: ToolErrorFormatterArgs) -> str:
+            seen.append("called")
+            return "should-not-be-used"
+
+        session = RealtimeSession(
+            mock_model,
+            mock_agent,
+            None,
+            run_config={"tool_error_formatter": formatter, "async_tool_calls": False},
+        )
+
+        await session._handle_tool_call(
+            RealtimeModelToolCallEvent(name="charge_card", call_id="call_custom", arguments="{}")
+        )
+
+        assert _sent_tool_output_strings(mock_model) == ["tool-level: card_declined"]
+        assert seen == []
 
     @pytest.mark.asyncio
     async def test_reject_pending_tool_call_uses_run_level_formatter(

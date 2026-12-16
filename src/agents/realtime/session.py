@@ -45,7 +45,7 @@ from ..logger import (
     log_tool_action_error,
     logger,
 )
-from ..run_config import ToolErrorFormatterArgs
+from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper, TContext
 from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE, FunctionTool, Tool, invoke_function_tool
 from ..tool_context import ToolContext
@@ -966,6 +966,32 @@ class RealtimeSession(RealtimeModelListener):
                 return gr_out.behavior["message"]
         return output
 
+    def _build_tool_context(
+        self,
+        event: RealtimeModelToolCallEvent,
+        agent: RealtimeAgent[Any],
+    ) -> ToolContext[Any]:
+        """Build the ``ToolContext`` for a Realtime tool call.
+
+        The Realtime run config carries Realtime-only keys (for example ``async_tool_calls``), so
+        only the settings shared with ``RunConfig`` are forwarded. This lets the default tool
+        failure handler honor ``tool_error_formatter`` the same way ``Runner`` does.
+        """
+        run_config_names = {
+            config_field.name for config_field in dataclasses.fields(RunConfig) if config_field.init
+        }
+        run_config = {
+            name: value for name, value in self._run_config.items() if name in run_config_names
+        }
+        return ToolContext.from_agent_context(
+            self._context_wrapper,
+            tool_name=event.name,
+            tool_call_id=event.call_id,
+            tool_arguments=event.arguments,
+            agent=agent,
+            run_config=run_config or None,
+        )
+
     def _build_realtime_tool_output(
         self,
         *,
@@ -1336,13 +1362,7 @@ class RealtimeSession(RealtimeModelListener):
                     route_role="function",
                     function_tool=func_tool,
                 )
-                tool_context = ToolContext.from_agent_context(
-                    self._context_wrapper,
-                    tool_name=event.name,
-                    tool_call_id=event.call_id,
-                    tool_arguments=event.arguments,
-                    agent=agent,
-                )
+                tool_context = self._build_tool_context(event, agent)
                 approval_status = await self._maybe_request_tool_approval(
                     event,
                     function_tool=func_tool,
@@ -1440,13 +1460,7 @@ class RealtimeSession(RealtimeModelListener):
                     tool_lookup_key=get_function_tool_lookup_key(event.name, None),
                     route_role="handoff",
                 )
-                tool_context = ToolContext.from_agent_context(
-                    self._context_wrapper,
-                    tool_name=event.name,
-                    tool_call_id=event.call_id,
-                    tool_arguments=event.arguments,
-                    agent=agent,
-                )
+                tool_context = self._build_tool_context(event, agent)
 
                 # Execute the handoff to get the new agent
                 self._context_wrapper._mark_tool_invocation_executed(
